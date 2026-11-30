@@ -280,7 +280,7 @@ suite("Save race integration", () => {
 
 suite("VS Code moves", () => {
   test("splits the old import and merges with an existing destination import", async function () {
-    this.timeout(30_000);
+    this.timeout(45_000);
     const workspace = vscode.workspace.workspaceFolders?.[0];
     assert.ok(workspace, "Launch the test host with a workspace folder");
     const fixture = vscode.Uri.file(await mkdtemp(join(workspace.uri.fsPath, "barrel-move-")));
@@ -296,6 +296,7 @@ suite("VS Code moves", () => {
       await vscode.extensions.getExtension("reeeeksai.auto-index-barrel")?.activate();
       await vscode.workspace.fs.createDirectory(file("old"));
       await vscode.workspace.fs.createDirectory(file("new"));
+      await vscode.workspace.fs.createDirectory(file("without-barrel"));
       await Promise.all([
         write("tsconfig.json", '{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}'),
         write("old/service.ts", "export class Service {}\n"),
@@ -341,6 +342,24 @@ suite("VS Code moves", () => {
       assert.strictEqual(consumer.isDirty, false);
       assert.doesNotMatch(await read("old/index.ts"), /from '\.\/service'/);
       assert.match(await read("new/index.ts"), /from '\.\/service'/);
+
+      const moveWithoutBarrel = new vscode.WorkspaceEdit();
+      moveWithoutBarrel.renameFile(file("new/service.ts"), file("without-barrel/service.ts"));
+      assert.strictEqual(await vscode.workspace.applyEdit(moveWithoutBarrel), true);
+      for (let attempt = 0; attempt < 100; attempt++) {
+        saved = await read("consumer.ts");
+        if (saved.includes("from './without-barrel/service'") && !consumer.isDirty) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+
+      assert.match(saved, /import \{ Service as Moved \} from '\.\/without-barrel\/service';/);
+      assert.match(saved, /import \{ Destination \} from '\.\/new';/);
+      assert.match(saved, /import \{ Other \} from '\.\/old';/);
+      assert.strictEqual(consumer.isDirty, false);
+      assert.doesNotMatch(await read("new/index.ts"), /from '\.\/service'/);
+      await assert.rejects(async () => vscode.workspace.fs.stat(file("without-barrel/index.ts")));
     } finally {
       await vscode.workspace.fs.delete(fixture, { recursive: true });
     }

@@ -716,6 +716,44 @@ async function findMovedImportDestination(
       break;
     }
   }
+  if (!exportsSameSymbols(target, target, [exportedName], config?.options)) {
+    return undefined;
+  }
+  return findDirectMoveSpecifier(consumer, target, config?.options, existingSpecifiers);
+}
+
+function findDirectMoveSpecifier(
+  consumer: vscode.Uri,
+  target: vscode.Uri,
+  options: ts.CompilerOptions = {
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+  },
+  existingSpecifiers: readonly string[],
+): string | undefined {
+  const mode = ts.getImpliedNodeFormatForFile(consumer.fsPath, undefined, ts.sys, options);
+  const targetMode = ts.getImpliedNodeFormatForFile(target.fsPath, undefined, ts.sys, options);
+  if (mode === ts.ModuleKind.CommonJS && targetMode === ts.ModuleKind.ESNext &&
+      (options.module === ts.ModuleKind.Node16 || options.module === ts.ModuleKind.Node18)) {
+    return undefined;
+  }
+
+  const relative = createRelativeModuleSpecifier(consumer, removeTypeScriptExtension(target));
+  const extension = target.path.slice(target.path.lastIndexOf(".")).toLowerCase();
+  const runtimeExtension = extension === ".mts" ? ".mjs" : extension === ".cts" ? ".cjs" :
+    extension === ".tsx" && options.jsx === ts.JsxEmit.Preserve ? ".jsx" : ".js";
+  const directSpecifiers = extension === ".mts" || extension === ".cts"
+    ? [relative + runtimeExtension]
+    : [relative, relative + runtimeExtension];
+
+  for (const specifier of [...existingSpecifiers, ...directSpecifiers]) {
+    const resolved = ts.resolveModuleName(
+      specifier, consumer.fsPath, options, ts.sys, undefined, undefined, mode,
+    ).resolvedModule;
+    if (resolved && sameUri(vscode.Uri.file(resolved.resolvedFileName), target)) {
+      return specifier;
+    }
+  }
   return undefined;
 }
 
@@ -1128,11 +1166,11 @@ function parseProjectConfiguration(
 
 function createRelativeModuleSpecifier(
   importerUri: vscode.Uri,
-  barrelFolderUri: vscode.Uri,
+  targetUri: vscode.Uri,
 ): string {
   const importerFolderPath = parentUri(importerUri).fsPath;
 
-  let relativePath = path.relative(importerFolderPath, barrelFolderUri.fsPath);
+  let relativePath = path.relative(importerFolderPath, targetUri.fsPath);
 
   relativePath = relativePath.replace(/\\/g, "/");
 
@@ -1140,7 +1178,7 @@ function createRelativeModuleSpecifier(
     return ".";
   }
 
-  if (!relativePath.startsWith(".")) {
+  if (!isRelativeModuleSpecifier(relativePath)) {
     relativePath = `./${relativePath}`;
   }
 
