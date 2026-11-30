@@ -41,11 +41,28 @@ export async function updateImportsInDocument(
 
   const version = document.version;
   const replacements = await findImportReplacements(document);
+  if (document.isClosed || document.version !== version) {
+    return 0;
+  }
 
+  const destinations = new Set(replacements.map((entry) => entry.newModuleSpecifier));
+  const existing = await findRepeatedBarrelSpecifiers(document);
+  for (const specifier of existing) {
+    destinations.add(specifier);
+  }
+  return applyImportReplacements(document, version, replacements, destinations);
+}
+
+async function applyImportReplacements(
+  document: vscode.TextDocument,
+  version: number,
+  replacements: readonly ImportReplacement[],
+  destinations: ReadonlySet<string>,
+): Promise<number> {
   if (
     document.isClosed ||
     document.version !== version ||
-    replacements.length === 0
+    (replacements.length === 0 && destinations.size === 0)
   ) {
     return 0;
   }
@@ -61,14 +78,27 @@ export async function updateImportsInDocument(
     );
   }
 
-  let expectedText = document.getText();
+  const originalText = document.getText();
+  let expectedText = originalText;
   for (const { range, newModuleSpecifier } of [...replacements].reverse()) {
     const start = document.offsetAt(range.start);
     const end = document.offsetAt(range.end);
     expectedText = expectedText.slice(0, start) + newModuleSpecifier + expectedText.slice(end);
   }
 
-  const applied = await vscode.workspace.applyEdit(workspaceEdit);
+  const combined = mergeNamedBarrelImports(expectedText, document.uri, destinations, document.eol);
+  let edit = workspaceEdit;
+  if (combined !== expectedText) {
+    edit = new vscode.WorkspaceEdit();
+    replaceChangedText(edit, document, originalText, combined);
+    expectedText = combined;
+  }
+
+  if (expectedText === originalText) {
+    return 0;
+  }
+
+  const applied = await vscode.workspace.applyEdit(edit);
 
   if (!applied) {
     throw new Error(`Could not update imports in ${document.uri.fsPath}`);
@@ -81,7 +111,137 @@ export async function updateImportsInDocument(
     throw new Error(`Could not save rewritten imports in ${document.uri.fsPath}`);
   }
 
-  return replacements.length;
+  return replacements.length || 1;
+}
+
+async function findRepeatedBarrelSpecifiers(document: vscode.TextDocument): Promise<string[]> {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const statement of parseDocument(document).statements) {
+    if (!ts.isImportDeclaration(statement) || !getNamedBindings(statement) ||
+        !ts.isStringLiteral(statement.moduleSpecifier)) {
+      continue;
+    }
+    const name = statement.moduleSpecifier.text;
+    if (seen.has(name)) {
+      repeated.add(name);
+    }
+    seen.add(name);
+  }
+
+  if (repeated.size === 0) {
+    return [];
+  }
+
+  const config = findProjectConfiguration(document.uri.fsPath);
+  const barrels: string[] = [];
+  for (const specifier of repeated) {
+    const resolved = await resolveImportedFile(document.uri, specifier, config);
+    if (resolved && isIndexFile(resolved)) {
+      barrels.push(specifier);
+    }
+  }
+  return barrels;
+}
+
+function replaceChangedText(
+  edit: vscode.WorkspaceEdit,
+  document: vscode.TextDocument,
+  before: string,
+  after: string,
+): void {
+  let start = 0;
+  while (start < Math.min(before.length, after.length) && before[start] === after[start]) {
+    start++;
+  }
+  let suffix = 0;
+  while (suffix < Math.min(before.length, after.length) - start &&
+      before[before.length - 1 - suffix] === after[after.length - 1 - suffix]) {
+    suffix++;
+  }
+
+  // Positions cannot fall between the two characters of a CRLF.
+  start = document.offsetAt(document.positionAt(start));
+  const end = before.length - suffix;
+  if (document.offsetAt(document.positionAt(end)) !== end) {
+    suffix--;
+  }
+  edit.replace(document.uri, new vscode.Range(
+    document.positionAt(start), document.positionAt(before.length - suffix),
+  ), after.slice(start, after.length - suffix));
+}
+
+function mergeNamedBarrelImports(
+  text: string,
+  uri: vscode.Uri,
+  destinations: ReadonlySet<string>,
+  eol: vscode.EndOfLine,
+): string {
+  const source = ts.createSourceFile(uri.fsPath, text, ts.ScriptTarget.Latest, true, getScriptKind(uri));
+  const groups = new Map<string, ts.ImportDeclaration[]>();
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement) || !statement.importClause ||
+        !ts.isStringLiteral(statement.moduleSpecifier) || !getNamedBindings(statement) ||
+        !destinations.has(statement.moduleSpecifier.text) || /\/\/|\/\*/.test(statement.getText(source))) {
+      continue;
+    }
+
+    const key = JSON.stringify([statement.moduleSpecifier.text, statement.importClause.isTypeOnly]);
+    const group = groups.get(key) ?? [];
+    group.push(statement);
+    groups.set(key, group);
+  }
+
+  const edits: { start: number; end: number; text: string }[] = [];
+  const printer = ts.createPrinter({
+    newLine: eol === vscode.EndOfLine.CRLF ? ts.NewLineKind.CarriageReturnLineFeed : ts.NewLineKind.LineFeed,
+  });
+  for (const group of groups.values()) {
+    if (group.length < 2 || group.filter((statement) => statement.importClause?.name).length > 1) {
+      continue;
+    }
+
+    const [first, ...rest] = group;
+    const firstClause = first.importClause!;
+    const defaultName = group.find((statement) => statement.importClause?.name)?.importClause?.name;
+    const elements = new Map<string, ts.ImportSpecifier>();
+    for (const statement of group) {
+      for (const binding of getNamedBindings(statement)!.elements) {
+        const key = JSON.stringify([(binding.propertyName ?? binding.name).text, binding.name.text, binding.isTypeOnly]);
+        elements.set(key, binding);
+      }
+    }
+
+    const combined = ts.factory.updateImportDeclaration(first, first.modifiers,
+      ts.factory.updateImportClause(firstClause, firstClause.isTypeOnly, defaultName,
+        ts.factory.createNamedImports([...elements.values()])),
+      first.moduleSpecifier, undefined,
+    );
+    ts.setEmitFlags(combined, ts.EmitFlags.NoLeadingComments | ts.EmitFlags.NoTrailingComments);
+    edits.push({
+      start: first.getStart(source), end: first.end,
+      text: printer.printNode(ts.EmitHint.Unspecified, combined, source),
+    });
+    for (const statement of rest) {
+      const start = statement.getStart(source);
+      const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+      const newline = text.indexOf("\n", statement.end);
+      const end = newline === -1 ? text.length : newline;
+      const standalone = /^[ \t]*$/.test(text.slice(lineStart, start)) &&
+        /^[ \t\r]*$/.test(text.slice(statement.end, end));
+      edits.push({
+        start: standalone ? lineStart : start,
+        end: standalone ? (newline === -1 ? end : end + 1) : statement.end,
+        text: "",
+      });
+    }
+  }
+
+  let merged = text;
+  for (const edit of edits.sort((left, right) => right.start - left.start)) {
+    merged = merged.slice(0, edit.start) + edit.text + merged.slice(edit.end);
+  }
+  return merged;
 }
 
 /**
@@ -284,6 +444,291 @@ async function findImportReplacements(
   }
 
   return replacements;
+}
+
+interface FileMove {
+  oldUri: vscode.Uri;
+  newUri: vscode.Uri;
+}
+
+export interface MovedBarrelImport {
+  consumer: vscode.Uri;
+  oldSpecifier: string;
+  oldBarrel: vscode.Uri;
+  localName: string;
+  exportedName: string;
+  target: vscode.Uri;
+}
+
+export async function captureMovedBarrelImports(
+  moves: readonly FileMove[],
+  token: vscode.CancellationToken,
+): Promise<MovedBarrelImport[]> {
+  const imports: MovedBarrelImport[] = [];
+  for (const move of moves) {
+    if (move.oldUri.scheme !== "file" ||
+        !vscode.workspace.getWorkspaceFolder(move.oldUri) ||
+        !vscode.workspace.getWorkspaceFolder(move.newUri) ||
+        sameUri(parentUri(move.oldUri), parentUri(move.newUri))) {
+      continue;
+    }
+
+    const stat = await vscode.workspace.fs.stat(move.oldUri);
+    const files = stat.type & vscode.FileType.Directory
+      ? await vscode.workspace.findFiles(
+        new vscode.RelativePattern(move.oldUri, "**/*.{ts,tsx,mts,cts}"),
+        EXCLUDED_GLOB,
+      )
+      : [move.oldUri];
+    for (const oldFile of files) {
+      if (token.isCancellationRequested) {
+        return [];
+      }
+      if (!/\.(?:tsx?|mts|cts)$/i.test(oldFile.path) || isIgnoredTypeScriptFile(oldFile)) {
+        continue;
+      }
+
+      const target = move.newUri.with({
+        path: move.newUri.path + oldFile.path.slice(move.oldUri.path.length),
+      });
+      imports.push(...await captureFileImports(oldFile, target, moves, token));
+    }
+  }
+  return imports;
+}
+
+async function captureFileImports(
+  oldFile: vscode.Uri,
+  target: vscode.Uri,
+  moves: readonly FileMove[],
+  token: vscode.CancellationToken,
+): Promise<MovedBarrelImport[]> {
+  const document = await vscode.workspace.openTextDocument(oldFile);
+  const source = parseDocument(document);
+  const names = new Set<string>();
+  const positions: ts.Node[] = [];
+  for (const statement of source.statements) {
+    if (ts.isExportDeclaration(statement) && statement.exportClause &&
+        ts.isNamedExports(statement.exportClause)) {
+      for (const element of statement.exportClause.elements) {
+        names.add(element.name.text);
+        positions.push(element.propertyName ?? element.name);
+      }
+      continue;
+    }
+
+    if (!ts.canHaveModifiers(statement) || !ts.getModifiers(statement)?.some(
+      (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword,
+    )) {
+      continue;
+    }
+
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (ts.isIdentifier(declaration.name)) {
+          names.add(declaration.name.text);
+          positions.push(declaration.name);
+        }
+      }
+    } else if ((ts.isClassDeclaration(statement) || ts.isFunctionDeclaration(statement) ||
+        ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) ||
+        ts.isEnumDeclaration(statement)) && statement.name) {
+      names.add(statement.name.text);
+      positions.push(statement.name);
+    }
+  }
+
+  const consumers = new Map<string, vscode.Uri>();
+  for (const position of positions) {
+    if (token.isCancellationRequested) {
+      return [];
+    }
+    const references = await vscode.commands.executeCommand<vscode.Location[]>(
+      "vscode.executeReferenceProvider",
+      oldFile,
+      document.positionAt(position.getStart(source)),
+    );
+    for (const reference of references ?? []) {
+      const uri = reference.uri;
+      if (uri.scheme === "file" && !isIndexFile(uri) &&
+          vscode.workspace.getWorkspaceFolder(uri) &&
+          !moves.some(({ oldUri }) => isInsideOrEqual(oldUri, uri))) {
+        consumers.set(uri.toString(), uri);
+      }
+    }
+  }
+
+  const imports: MovedBarrelImport[] = [];
+  for (const consumer of consumers.values()) {
+    if (token.isCancellationRequested) {
+      return [];
+    }
+    const consumerDocument = await vscode.workspace.openTextDocument(consumer);
+    const config = findProjectConfiguration(consumer.fsPath);
+    for (const statement of parseDocument(consumerDocument).statements) {
+      const bindings = getNamedBindings(statement);
+      if (!bindings || !ts.isImportDeclaration(statement) ||
+          !ts.isStringLiteral(statement.moduleSpecifier)) {
+        continue;
+      }
+      const oldSpecifier = statement.moduleSpecifier.text;
+      const oldBarrel = await resolveImportedFile(consumer, oldSpecifier, config);
+      if (!oldBarrel || !isIndexFile(oldBarrel)) {
+        continue;
+      }
+
+      for (const binding of bindings.elements) {
+        const exportedName = (binding.propertyName ?? binding.name).text;
+        if (names.has(exportedName) && exportsSameSymbols(oldFile, oldBarrel, [exportedName], config?.options)) {
+          imports.push({ consumer, oldSpecifier, oldBarrel, localName: binding.name.text, exportedName, target });
+        }
+      }
+    }
+  }
+  return imports;
+}
+
+export async function repairMovedBarrelImports(imports: readonly MovedBarrelImport[]): Promise<number> {
+  const byConsumer = new Map<string, MovedBarrelImport[]>();
+  for (const entry of imports) {
+    const key = entry.consumer.toString();
+    const entries = byConsumer.get(key) ?? [];
+    entries.push(entry);
+    byConsumer.set(key, entries);
+  }
+
+  let updated = 0;
+  for (const entries of byConsumer.values()) {
+    const { consumer } = entries[0];
+    if (!(await isFile(consumer))) {
+      continue;
+    }
+    const document = await vscode.workspace.openTextDocument(consumer);
+    const version = document.version;
+    const source = parseDocument(document);
+    const existingSpecifiers = source.statements.flatMap((statement) =>
+      ts.isImportDeclaration(statement) && getNamedBindings(statement) &&
+      ts.isStringLiteral(statement.moduleSpecifier) ? [statement.moduleSpecifier.text] : [],
+    );
+    const config = findProjectConfiguration(consumer.fsPath);
+    const replacements: ImportReplacement[] = [];
+    const destinations = new Set<string>();
+    const printer = ts.createPrinter({
+      newLine: document.eol === vscode.EndOfLine.CRLF ? ts.NewLineKind.CarriageReturnLineFeed : ts.NewLineKind.LineFeed,
+    });
+
+    for (const statement of source.statements) {
+      const bindings = getNamedBindings(statement);
+      if (!bindings || !ts.isImportDeclaration(statement) ||
+          !ts.isStringLiteral(statement.moduleSpecifier) || !statement.importClause) {
+        continue;
+      }
+      const specifier = statement.moduleSpecifier.text;
+      const remaining: ts.ImportSpecifier[] = [];
+      const groups = new Map<string, ts.ImportSpecifier[]>();
+      for (const binding of bindings.elements) {
+        const matches = entries.filter((entry) => entry.oldSpecifier === specifier &&
+          entry.localName === binding.name.text &&
+          entry.exportedName === (binding.propertyName ?? binding.name).text);
+        const destination = matches.length === 1
+          ? await findMovedImportDestination(matches[0], config, existingSpecifiers)
+          : undefined;
+        if (!destination) {
+          remaining.push(binding);
+          continue;
+        }
+        const group = groups.get(destination) ?? [];
+        group.push(binding);
+        groups.set(destination, group);
+      }
+
+      if (!groups.size || document.isClosed || document.version !== version) {
+        continue;
+      }
+
+      const clause = statement.importClause;
+      const printImport = (moduleName: string, elements: ts.ImportSpecifier[], keepDefault: boolean) => {
+        const updated = ts.factory.updateImportDeclaration(
+          statement, statement.modifiers,
+          ts.factory.updateImportClause(
+            clause, clause.isTypeOnly, keepDefault ? clause.name : undefined,
+            elements.length ? ts.factory.updateNamedImports(bindings, elements) : undefined,
+          ),
+          moduleName === specifier ? statement.moduleSpecifier : ts.factory.createStringLiteral(
+            moduleName, statement.moduleSpecifier.getText(source).startsWith("'"),
+          ),
+          undefined,
+        );
+        ts.setEmitFlags(updated, ts.EmitFlags.NoLeadingComments | ts.EmitFlags.NoTrailingComments);
+        return printer.printNode(ts.EmitHint.Unspecified, updated, source);
+      };
+      const lines = remaining.length || clause.name ? [printImport(specifier, remaining, true)] : [];
+      for (const [destination, elements] of groups) {
+        lines.push(printImport(destination, elements, false));
+        destinations.add(destination);
+      }
+      replacements.push({
+        range: new vscode.Range(document.positionAt(statement.getStart(source)), document.positionAt(statement.end)),
+        newModuleSpecifier: lines.join(document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n"),
+      });
+    }
+    updated += await applyImportReplacements(document, version, replacements, destinations);
+  }
+  return updated;
+}
+
+async function findMovedImportDestination(
+  entry: MovedBarrelImport,
+  config: ProjectConfiguration | undefined,
+  existingSpecifiers: readonly string[],
+): Promise<string | undefined> {
+  const { consumer, oldBarrel, oldSpecifier, exportedName, target } = entry;
+  const root = vscode.workspace.getWorkspaceFolder(target)?.uri;
+  if (!root || !(await isFile(target))) {
+    return undefined;
+  }
+
+  const current = await resolveImportedFile(consumer, oldSpecifier, config);
+  if (current && (!sameUri(current, oldBarrel) ||
+      exportsSameSymbols(target, current, [exportedName], config?.options))) {
+    return undefined;
+  }
+
+  for (let folder = parentUri(target); isInsideOrEqual(root, folder); folder = parentUri(folder)) {
+    const index = vscode.Uri.joinPath(folder, INDEX_FILE_NAME);
+    if (!isInsideOrEqual(folder, consumer) && !sameUri(index, oldBarrel) &&
+        await isFile(index)) {
+      const relative = createRelativeModuleSpecifier(consumer, folder);
+      const resolved = await resolveImportedFile(consumer, relative, config);
+      if (resolved && sameUri(resolved, index) &&
+          await barrelDirectlyForwards(index, target, [exportedName]) &&
+          exportsSameSymbols(target, index, [exportedName], config?.options)) {
+        for (const specifier of existingSpecifiers) {
+          const existing = await resolveImportedFile(consumer, specifier, config);
+          if (existing && sameUri(existing, index)) {
+            return specifier;
+          }
+        }
+        return relative;
+      }
+    }
+    if (sameUri(root, folder)) {
+      break;
+    }
+  }
+  return undefined;
+}
+
+function parseDocument(document: vscode.TextDocument): ts.SourceFile {
+  return ts.createSourceFile(document.uri.fsPath, document.getText(), ts.ScriptTarget.Latest,
+    true, getScriptKind(document.uri));
+}
+
+function getNamedBindings(statement: ts.Statement): ts.NamedImports | undefined {
+  const bindings = ts.isImportDeclaration(statement) && !statement.attributes
+    ? statement.importClause?.namedBindings
+    : undefined;
+  return bindings && ts.isNamedImports(bindings) ? bindings : undefined;
 }
 
 function isIndexFile(uri: vscode.Uri): boolean {
@@ -784,12 +1229,13 @@ function isInsideOrEqual(parent: vscode.Uri, child: vscode.Uri): boolean {
     return false;
   }
 
-  const relativePath = path.posix.relative(parent.path, child.path);
-
-  return (
-    relativePath === "" ||
-    (!relativePath.startsWith("..") && !path.posix.isAbsolute(relativePath))
+  const ignoreCase = process.platform === "win32" && parent.scheme === "file";
+  const relativePath = path.posix.relative(
+    ignoreCase ? parent.path.toLowerCase() : parent.path,
+    ignoreCase ? child.path.toLowerCase() : child.path,
   );
+  return relativePath !== ".." && !relativePath.startsWith("../") &&
+    !path.posix.isAbsolute(relativePath);
 }
 
 function removeTypeScriptExtension(uri: vscode.Uri): vscode.Uri {

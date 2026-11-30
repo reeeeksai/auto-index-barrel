@@ -102,11 +102,35 @@ suite("Barrel generator", () => {
     assert.ok(result.includes("export * from '../shared/custom.service';"));
   });
 
+  test("regenerates legacy local wildcard exports above an empty custom section", () => {
+    const previous = 'export * from "./current";\r\nexport * from "./nested/stale";\r\n';
+    const result = mergeBarrelContents(previous, ["export * from './current';"]);
+
+    assert.strictEqual(result,
+      "// Generated exports\r\nexport * from './current';\r\n\r\n// Custom exports\r\n");
+    assert.strictEqual(mergeBarrelContents(result, ["export * from './current';"]), result);
+  });
+
+  test("replaces all existing content in a barrel without a custom marker", () => {
+    const previous = "export { Local } from './local';\n" +
+      "export * from '../shared';\n" +
+      "export type * from './types';\n" +
+      "export const version = 1;\n";
+    const result = mergeBarrelContents(previous, ["export * from './current';"]);
+    assert.strictEqual(result,
+      "// Generated exports\nexport * from './current';\n\n// Custom exports\n");
+  });
+
+  test("preserves explicit custom exports after the first regeneration", () => {
+    const marked = "// Generated exports\n\n// Custom exports\nexport * from './explicit';\n";
+    assert.strictEqual(mergeBarrelContents(marked, []), marked);
+  });
+
   test("ignores marker text in template literals and block comments", () => {
     const existing = "export const text = `inside\n// Custom exports\n`;\n" +
       "/*\n// Custom exports\n*/\n";
     const result = mergeBarrelContents(existing, []);
-    assert.ok(result.endsWith("// Custom exports\n" + existing));
+    assert.strictEqual(result, "// Generated exports\n\n// Custom exports\n");
     assert.strictEqual(mergeBarrelContents(result, []), result);
   });
 
@@ -249,6 +273,76 @@ suite("Save race integration", () => {
       assert.strictEqual(await document.save(), true);
     } finally {
       await vscode.workspace.fs.delete(folderUri, { recursive: true });
+    }
+  });
+});
+
+
+suite("VS Code moves", () => {
+  test("splits the old import and merges with an existing destination import", async function () {
+    this.timeout(30_000);
+    const workspace = vscode.workspace.workspaceFolders?.[0];
+    assert.ok(workspace, "Launch the test host with a workspace folder");
+    const fixture = vscode.Uri.file(await mkdtemp(join(workspace.uri.fsPath, "barrel-move-")));
+    const file = (relative: string) => vscode.Uri.joinPath(fixture, relative);
+    const encoder = new TextEncoder();
+    const write = (relative: string, text: string) =>
+      vscode.workspace.fs.writeFile(file(relative), encoder.encode(text));
+    const read = async (relative: string) =>
+      new TextDecoder().decode(await vscode.workspace.fs.readFile(file(relative)));
+
+    try {
+      await vscode.extensions.getExtension("vscode.typescript-language-features")?.activate();
+      await vscode.extensions.getExtension("reeeeksai.auto-index-barrel")?.activate();
+      await vscode.workspace.fs.createDirectory(file("old"));
+      await vscode.workspace.fs.createDirectory(file("new"));
+      await Promise.all([
+        write("tsconfig.json", '{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}'),
+        write("old/service.ts", "export class Service {}\n"),
+        write("old/other.ts", "export class Other {}\n"),
+        write("old/index.ts", "// Generated exports\nexport * from './service';\n" +
+          "export * from './other';\n\n// Custom exports\n"),
+        write("new/other.ts", "export class Destination {}\n"),
+        write("new/index.ts", "// Generated exports\nexport * from './other';\n\n// Custom exports\n"),
+        write("consumer.ts", "import { Service as Moved, Other } from './old';\n" +
+          "import { Destination } from './new';\n" +
+          "export const consumer = [new Moved(), new Other(), new Destination()];\n"),
+      ]);
+
+      const consumer = await vscode.workspace.openTextDocument(file("consumer.ts"));
+      await vscode.window.showTextDocument(consumer);
+      const service = await vscode.workspace.openTextDocument(file("old/service.ts"));
+      const position = service.positionAt(service.getText().indexOf("Service"));
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const references = await vscode.commands.executeCommand<vscode.Location[]>(
+          "vscode.executeReferenceProvider", service.uri, position,
+        );
+        if (references?.some(({ uri }) => uri.toString() === consumer.uri.toString())) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+
+      const move = new vscode.WorkspaceEdit();
+      move.renameFile(file("old/service.ts"), file("new/service.ts"));
+      assert.strictEqual(await vscode.workspace.applyEdit(move), true);
+
+      let saved = "";
+      for (let attempt = 0; attempt < 100; attempt++) {
+        saved = await read("consumer.ts");
+        if (/import \{[^}]*Service as Moved[^}]*\} from '\.\/new';/.test(saved) && !consumer.isDirty) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.match(saved, /import \{ Other \} from '\.\/old';/);
+      assert.match(saved, /import \{ Service as Moved, Destination \} from '\.\/new';/);
+      assert.strictEqual(saved.match(/from '\.\/new'/g)?.length, 1);
+      assert.strictEqual(consumer.isDirty, false);
+      assert.doesNotMatch(await read("old/index.ts"), /from '\.\/service'/);
+      assert.match(await read("new/index.ts"), /from '\.\/service'/);
+    } finally {
+      await vscode.workspace.fs.delete(fixture, { recursive: true });
     }
   });
 });

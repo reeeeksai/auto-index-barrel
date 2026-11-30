@@ -12,7 +12,13 @@ import {
   regenerateBarrel,
 } from "./barrel-generator";
 
-import { updateAllImports, updateImportsInDocument } from "./import-rewriter";
+import {
+  captureMovedBarrelImports,
+  repairMovedBarrelImports,
+  updateAllImports,
+  updateImportsInDocument,
+  type MovedBarrelImport,
+} from "./import-rewriter";
 
 const COMMAND_REGENERATE_ALL = "autoIndexBarrel.regenerateAll";
 
@@ -32,6 +38,29 @@ export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("Auto Index Barrel");
 
   const pendingUpdates = new Map<string, NodeJS.Timeout>();
+  const movePlans = new Map<string, { capturedAt: number; imports: MovedBarrelImport[] }>();
+  const moveKey = (files: vscode.FileRenameEvent["files"]) => JSON.stringify(
+    files.map(({ oldUri, newUri }) => [oldUri.toString(), newUri.toString()]).sort(),
+  );
+
+  const prepareMoveDisposable = vscode.workspace.onWillRenameFiles((event) => {
+    const key = moveKey(event.files);
+    const now = Date.now();
+    for (const [previousKey, plan] of movePlans) {
+      if (now - plan.capturedAt > 60_000) {
+        movePlans.delete(previousKey);
+      }
+    }
+    movePlans.delete(key);
+
+    event.waitUntil(captureMovedBarrelImports(event.files, event.token).then((imports) => {
+      if (!event.token.isCancellationRequested && imports.length) {
+        movePlans.set(key, { capturedAt: Date.now(), imports });
+      }
+    }).catch((error: unknown) => {
+      logError(output, "Could not analyze barrel imports before the move", error);
+    }));
+  });
 
   /*
    * Prevents recursive saves when import rewriting modifies
@@ -130,6 +159,9 @@ export function activate(context: vscode.ExtensionContext): void {
    * Handles files and folders that were renamed or moved.
    */
   const renameDisposable = vscode.workspace.onDidRenameFiles(async (event) => {
+    const key = moveKey(event.files);
+    const plan = movePlans.get(key);
+    movePlans.delete(key);
     const changedUris = event.files.flatMap((item) => [
       item.oldUri,
       item.newUri,
@@ -159,6 +191,14 @@ export function activate(context: vscode.ExtensionContext): void {
       output,
       "rename-final",
       true,
+      plan && Date.now() - plan.capturedAt <= 60_000
+        ? async () => {
+          const count = await repairMovedBarrelImports(plan.imports);
+          if (count) {
+            output.appendLine(`Updated ${count} barrel import declarations after the move.`);
+          }
+        }
+        : undefined,
     );
 
     for (const item of event.files) {
@@ -385,7 +425,7 @@ export function activate(context: vscode.ExtensionContext): void {
         {
           modal: true,
           detail:
-            "This creates configured missing barrels, regenerates existing barrels, and updates safe direct imports. Files with pending edits still need a manual save.",
+            "This creates configured missing barrels, regenerates existing barrels, and updates safe direct imports. Existing barrels without a // Custom exports marker will be replaced. Files with pending edits still need a manual save.",
         },
         "Regenerate Everything",
       );
@@ -464,6 +504,7 @@ export function activate(context: vscode.ExtensionContext): void {
     changeDisposable,
     deleteDisposable,
     createFilesDisposable,
+    prepareMoveDisposable,
     renameDisposable,
     saveImportsDisposable,
     regenerateAllCommand,
@@ -478,6 +519,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
 
         pendingUpdates.clear();
+        movePlans.clear();
         importRewriteInProgress.clear();
       },
     },
@@ -544,6 +586,7 @@ function scheduleAffectedUpdate(
   output: vscode.OutputChannel,
   keyPrefix: string,
   includeFolderMoves = false,
+  afterUpdate?: () => Promise<void>,
 ): void {
   const relevantUris = uris.filter(
     (uri) =>
@@ -564,6 +607,7 @@ function scheduleAffectedUpdate(
   replacePendingTimeout(key, delayMs, pendingUpdates, async () => {
     try {
       const count = await regenerateAffectedBarrels(relevantUris);
+      await afterUpdate?.();
 
       if (count > 0) {
         output.appendLine(

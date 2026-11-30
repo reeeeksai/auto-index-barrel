@@ -43,7 +43,7 @@ export async function regenerateBarrel(
   barrelFolderUri: vscode.Uri,
   createIfMissing = false,
 ): Promise<boolean> {
-  const key = barrelFolderUri.toString();
+  const key = uriKey(barrelFolderUri);
   const previous = barrelUpdateQueues.get(key) ?? Promise.resolve();
 
   let release: () => void = () => undefined;
@@ -342,12 +342,11 @@ function findAffectedBarrelFolders(
       continue;
     }
 
+    const rootKey = uriKey(workspaceRoot);
+    const rootPrefix = rootKey.replace(/\/$/, "") + "/";
     let folder = parentUri(changedUri);
-    while (
-      folder.path === workspaceRoot.path ||
-      folder.path.startsWith(workspaceRoot.path.replace(/\/$/, "") + "/")
-    ) {
-      folders.set(folder.toString(), folder);
+    while (uriKey(folder) === rootKey || uriKey(folder).startsWith(rootPrefix)) {
+      folders.set(uriKey(folder), folder);
       const parent = parentUri(folder);
       if (sameUri(folder, workspaceRoot) || sameUri(folder, parent)) {
         break;
@@ -523,8 +522,13 @@ function getFileName(uri: vscode.Uri): string | undefined {
   return uri.path.split("/").pop();
 }
 
+function uriKey(uri: vscode.Uri): string {
+  const value = uri.toString();
+  return process.platform === "win32" && uri.scheme === "file" ? value.toLowerCase() : value;
+}
+
 function sameUri(left: vscode.Uri, right: vscode.Uri): boolean {
-  return left.toString() === right.toString();
+  return uriKey(left) === uriKey(right);
 }
 
 function createGeneratedExports(indexUri: vscode.Uri, exportPaths: readonly string[]): string[] {
@@ -615,8 +619,8 @@ function createGeneratedExports(indexUri: vscode.Uri, exportPaths: readonly stri
     return [printer.printNode(ts.EmitHint.Unspecified, namedExport, source)];
   });
 }
-function findBarrelMarker(text: string, marker: string): number | undefined {
-  const source = ts.createSourceFile(INDEX_FILE_NAME, text, ts.ScriptTarget.Latest, true);
+function findBarrelMarker(source: ts.SourceFile, marker: string): number | undefined {
+  const text = source.text;
   for (const node of [...source.statements, source.endOfFileToken]) {
     for (const comment of ts.getLeadingCommentRanges(text, node.pos) ?? []) {
       if (comment.kind !== ts.SyntaxKind.SingleLineCommentTrivia || text.slice(comment.pos, comment.end).trimEnd() !== marker) {
@@ -641,11 +645,11 @@ export function mergeBarrelContents(
   const eol = existingContents?.match(/\r?\n/)?.[0] ?? "\n";
   const bom = existingContents?.startsWith("\uFEFF") ? "\uFEFF" : "";
   const previous = existingContents?.slice(bom.length) ?? "";
-  const marker = findBarrelMarker(previous, CUSTOM_EXPORTS_MARKER);
-  const isGenerated = findBarrelMarker(previous, GENERATED_EXPORTS_MARKER) === 0;
+  const source = ts.createSourceFile(INDEX_FILE_NAME, previous, ts.ScriptTarget.Latest, true);
+  const marker = findBarrelMarker(source, CUSTOM_EXPORTS_MARKER);
   const customSection = marker !== undefined
     ? previous.slice(marker)
-    : CUSTOM_EXPORTS_MARKER + eol + (isGenerated ? "" : previous);
+    : CUSTOM_EXPORTS_MARKER + eol;
 
   const customLines = new Set(
     customSection.split(/\r?\n/).map((line) => line.trim()),
